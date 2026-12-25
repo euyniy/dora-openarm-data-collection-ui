@@ -266,8 +266,23 @@ KER_STALE_AFTER_S = 1.0
 
 # Which inputs have ever delivered something. A dataflow wires up only the
 # nodes it uses, and a node is never told what it was wired to, so a panel
-# earns its place on screen by having produced data at least once.
+# earns its place on screen by having produced data at least once. The
+# cameras and the lifter are also known from the metadata's equipment.
 seen_inputs: set[str] = set()
+
+# The cameras the robot has, as input ids, from the metadata's equipment
+# (launcher/task_metadata.py compose()). Every one of them must deliver: one
+# that has sent nothing since the start reads No signal and raises the errors
+# panel, like one that stopped. Without this it would look like a camera the
+# robot does not have, since a camera node that cannot open its camera keeps
+# trying and sends nothing. Empty for a bare task file (no robot equipment):
+# a camera then earns its place by sending a frame.
+expected_cameras: frozenset[str] = frozenset()
+# How long after the start an expected camera may still be silent before it
+# counts as missing: the cameras take a moment to open, and a camera node's
+# second and third tries (1 s and 2 s after the first) fall within it.
+CAMERA_START_GRACE_S = 5.0
+started_at = time.monotonic()
 
 # VR packet arrival times (ns) published by udp-receiver as
 # `vr_receive_times` or `vr_recv_ts` (deprecated).
@@ -490,17 +505,42 @@ def _store_camera_frame(event_id: str, value, metadata) -> None:
     frame_received_at[event_id] = time.monotonic()
 
 
+def _equipment_cameras(metadata) -> frozenset[str]:
+    """Return the input ids of the cameras in a metadata's equipment."""
+    try:
+        cameras = metadata["equipment"]["perceptions"]["cameras"]
+        names = {f"camera_{name}" for name in cameras}
+    except (KeyError, TypeError):
+        # A bare task file (no robot equipment) names no cameras.
+        return frozenset()
+    return frozenset(names.intersection(CAMERA_INPUTS))
+
+
+def _camera_never_started(name: str) -> bool:
+    """Whether a camera the robot has is still silent after the start."""
+    return (
+        name in expected_cameras
+        and name not in seen_inputs
+        and time.monotonic() - started_at > CAMERA_START_GRACE_S
+    )
+
+
 def _camera_view_status() -> dict[str, bool]:
     """Whether each viewed camera is delivering, keyed by input id.
 
-    A camera that never sent a frame is left out: this dataflow did not wire
-    it, so its tile stays hidden rather than reading No signal forever.
+    A camera the robot has (expected_cameras) that never sent a frame is not
+    delivering. Any other camera that never sent one is left out: this robot
+    has none, so its tile stays hidden rather than reading No signal forever.
     """
     now = time.monotonic()
-    return {
+    status = {
         name: now - received_at <= CAMERA_VIEW_SILENT_AFTER_S
         for name, received_at in frame_received_at.items()
     }
+    for name in CAMERA_VIEW_INPUTS:
+        if _camera_never_started(name):
+            status[name] = False
+    return status
 
 
 def _update_arm_health(side: str, value) -> None:
@@ -1063,9 +1103,10 @@ async def _stats() -> AsyncIterable[ServerSentEvent]:
         now = time.time()
         snapshot = {}
         for name, s in camera_stats.items():
-            if name not in seen_inputs:
-                # Not wired in this dataflow; the row stays hidden rather
-                # than sitting at "-- Hz" for the whole session.
+            if name not in seen_inputs and not _camera_never_started(name):
+                # This robot has no such camera; the row stays hidden rather
+                # than sitting at "-- Hz" for the whole session. A camera it
+                # has that never started is reported, at 0 Hz.
                 continue
             series = camera_timestamps[name]
             if not series or now - series[-1] > CAMERA_STALE_AFTER_S:
@@ -1444,7 +1485,9 @@ def main():
     tasks = metadata.get("tasks")
     if not tasks:
         raise SystemExit(f"{args.metadata_file}: `tasks` is missing or empty")
-    global lifter_equipped, leader
+    global lifter_equipped, leader, expected_cameras, started_at
+    expected_cameras = _equipment_cameras(metadata)
+    started_at = time.monotonic()
     try:
         lifter_equipped = "lifter" in metadata["equipment"]["embodiments"]
     except (KeyError, TypeError):

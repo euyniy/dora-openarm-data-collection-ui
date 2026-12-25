@@ -53,6 +53,12 @@ always, and below it either the head pair (`camera_head_left`,
 a camera of its pair stops, even while the other pair is on screen. A tile
 shows No signal once its camera has sent nothing for 2 s.
 
+Which cameras there are comes from the metadata's
+`equipment.perceptions.cameras`. Each of them must deliver: one that has sent
+nothing 5 s after the start shows No signal and is listed in the errors, like
+one that stopped. With a bare task file (no equipment) a camera is shown once
+it has sent a frame.
+
 Frames must be JPEG (`encoding` metadata `jpeg`, or none). They are forwarded
 as they are over one WebSocket (`/cameras?group=head|wrist`), newest frame
 only, at `CAMERA_VIEW_FPS`. Only the ceiling and the picked pair are sent, and
